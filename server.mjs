@@ -68,6 +68,7 @@ server.on('upgrade', (req, sock) => {
 });
 function parse(c) {
   for (;;) {
+    if (!clients.has(c)) return; // dropped (closed) sockets don't act on buffered frames
     const b = c.buf; if (b.length < 2) return;
     const fin = b[0] & 0x80, op = b[0] & 0x0f, masked = b[1] & 0x80; let len = b[1] & 0x7f, off = 2;
     if (len === 126) { if (b.length < 4) return; len = b.readUInt16BE(2); off = 4; }
@@ -77,7 +78,7 @@ function parse(c) {
     let payload = b.subarray(off + (masked ? 4 : 0), need);
     if (masked) { const mk = b.subarray(off, off + 4); payload = Buffer.from(payload); for (let i = 0; i < payload.length; i++) payload[i] ^= mk[i & 3]; }
     c.buf = b.subarray(need);
-    if (op === 0x8) { c.sock.end(); return; }
+    if (op === 0x8) { frame(c, payload.subarray(0, 2), 0x8); drop(c, true); return; } // v0.8.5: echo the close and drop right away so friends see 'offline' at once (proxies may hold half-closed sockets)
     if (op === 0x9) { frame(c, payload, 0xA); continue; }
     if (op === 0xA) { c.alive = true; continue; }
     if (op === 0x1 || op === 0x0) {
@@ -163,7 +164,7 @@ function leave(c) {
   r.players.forEach(p => send(p, { t: 'left', id: c.id }));
   broadcastRoster(r); roomChanged(r);
 }
-function drop(c) { if (!clients.has(c)) return; clients.delete(c); unqueue(c); leave(c); presDrop(c); try { c.sock.destroy(); } catch (e) {} }
+function drop(c, graceful) { if (!clients.has(c)) return; clients.delete(c); unqueue(c); leave(c); presDrop(c); try { if (graceful) c.sock.end(); else c.sock.destroy(); } catch (e) {} }
 
 // ---------- v0.8.5 friends presence ----------
 // pres: account id -> { socks: Set(presence sockets), code, name, friends: Map(friendId -> friendCode), last: 'status|room', inv: Map }
