@@ -1,6 +1,8 @@
 // Dead Midway server: static file host for dist/ + a tiny WebSocket room relay + (v0.8.0) the game API in api.mjs:
 // guest accounts + cloud saves, daily/weekly event leaderboards, co-op quick match, privacy-friendly analytics.
 // Optional env (v0.8.0): DATABASE_URL (Postgres; else memory), DATA_DIR (file snapshot for the memory store), ADMIN_KEY (analytics summary).
+// v0.8.5: friends presence over the same WebSocket (see "presence" below): {t:'hello', id, token} authenticates a socket as a
+// cloud account; friends see online / in lobby / in a match / playing solo, and a one-tap co-op invite. No chat, no IPs.
 // Zero dependencies (Node 18+). Run:  node server/server.mjs   (PORT env, default 8787)
 // v0.7.0 deploy settings (all optional env vars, see SERVER_SETUP.md / render.yaml):
 //   PORT             listen port (Render sets this)            STATIC_DIR   folder to serve, or "none" for relay-only
@@ -14,7 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { openStore } from './store.mjs';
-import { createApi } from './api.mjs';
+import { createApi, checkToken, ensureFriendCode, cleanDisplayName, FCODE_RE } from './api.mjs';
 
 const PORT = +(process.env.PORT || 8787);
 const ROOT = path.resolve(process.env.STATIC_DIR || path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'dist'));
@@ -22,9 +24,10 @@ const MAX_PLAYERS = 4, MAX_MSG = 512 * 1024, MAX_BUFFER = 1.5 * 1024 * 1024;
 const STATIC_OFF = String(process.env.STATIC_DIR || '').toLowerCase() === 'none' || !fs.existsSync(ROOT);
 const ORIGINS = String(process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim().replace(/\/$/, '')).filter(Boolean);
 const MAX_CLIENTS = +(process.env.MAX_CLIENTS || 400), MAX_ROOMS = +(process.env.MAX_ROOMS || 150), MSG_PER_SEC = 120;
-const VERSION = '0.8.0', started = Date.now();
+const VERSION = '0.8.5', started = Date.now();
 const store = await openStore();
-const api = createApi({ store, version: VERSION, originOk, ORIGINS, adminKey: process.env.ADMIN_KEY || '', log: s => log(s) });
+const presence = { statusOf: id => statusOf(id), friendsChanged: (a, b, added) => friendsChanged(a, b, added), requestsChanged: id => notify(id, { t: 'fr' }), profileChanged: id => profileChanged(id) };
+const api = createApi({ store, version: VERSION, originOk, ORIGINS, adminKey: process.env.ADMIN_KEY || '', log: s => log(s), presence });
 function originOk(o) { return !ORIGINS.length || (o && ORIGINS.includes(String(o).replace(/\/$/, ''))); }
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.webp': 'image/webp', '.mp3': 'audio/mpeg', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml' };
 
@@ -32,7 +35,7 @@ const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '
 const server = http.createServer((req, res) => {
   const url = decodeURIComponent((req.url || '/').split('?')[0]);
   const cors = { 'Access-Control-Allow-Origin': ORIGINS.length ? (originOk(req.headers.origin) ? req.headers.origin : 'null') : '*', 'Vary': 'Origin' };
-  if (url === '/healthz') { res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...cors }); return res.end(JSON.stringify({ ok: true, version: VERSION, rooms: rooms.size, clients: clients.size, queue: quickQ.length, store: store.kind + (store.degraded ? ' (' + store.degraded + ')' : ''), uptime: Math.round((Date.now() - started) / 1000) })); }
+  if (url === '/healthz') { res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...cors }); return res.end(JSON.stringify({ ok: true, version: VERSION, rooms: rooms.size, clients: clients.size, queue: quickQ.length, online: pres.size, store: store.kind + (store.degraded ? ' (' + store.degraded + ')' : ''), uptime: Math.round((Date.now() - started) / 1000) })); }
   if (req.method === 'OPTIONS') { res.writeHead(204, { ...cors, 'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, Authorization', 'Access-Control-Max-Age': '600' }); return res.end(); }
   if (url.startsWith('/api/')) return api(req, res, url, cors); // v0.8.0: accounts, cloud save, events/leaderboards, analytics
   if (STATIC_OFF) { res.writeHead(url === '/' ? 200 : 404, { 'Content-Type': 'text/plain', ...cors }); return res.end(url === '/' ? 'Dead Midway co-op server ' + VERSION + ' is running. WebSocket endpoint: /ws' : 'not found'); }
@@ -106,12 +109,14 @@ function roster(r) { return r.players.map(p => ({ id: p.id, name: p.name, host: 
 function broadcastRoster(r) { const list = roster(r); r.players.forEach(p => send(p, { t: 'roster', players: list })); }
 function clean(n) { return String(n || 'Survivor').replace(/[<>]/g, '').trim().slice(0, 14) || 'Survivor'; }
 function handle(c, m) {
+  if (m.t === 'hello' || m.t === 'hb' || m.t === 'invite' || m.t === 'bye') return presMsg(c, m); // v0.8.5 friends presence
+  if ((m.t === 'create' || m.t === 'join' || m.t === 'quick') && m.pk) linkAcct(c, m.pk);
   if (m.t === 'create') {
     if (rooms.size >= MAX_ROOMS) return send(c, { t: 'error', msg: 'Servers are busy right now. Please try again in a minute.' });
     unqueue(c); leave(c); c.name = clean(m.name);
     const r = { code: code(), host: c, players: [c], locked: false, created: Date.now() }; rooms.set(r.code, r); c.room = r;
     send(c, { t: 'joined', code: r.code, id: c.id, host: true, players: roster(r) });
-    log(`room ${r.code} created by ${c.name}`);
+    log(`room ${r.code} created by ${c.name}`); roomChanged(r);
   } else if (m.t === 'join') {
     const r = rooms.get(String(m.code || '').toUpperCase());
     if (!r) return send(c, { t: 'error', msg: 'Room not found. Check the code.' });
@@ -119,9 +124,9 @@ function handle(c, m) {
     if (r.players.length >= MAX_PLAYERS) return send(c, { t: 'error', msg: 'Room is full (4 players).' });
     unqueue(c); leave(c); c.name = clean(m.name); r.players.push(c); c.room = r;
     send(c, { t: 'joined', code: r.code, id: c.id, host: false, players: roster(r) });
-    broadcastRoster(r); log(`${c.name} joined ${r.code} (${r.players.length})`);
+    broadcastRoster(r); log(`${c.name} joined ${r.code} (${r.players.length})`); roomChanged(r);
   } else if (m.t === 'lock') {
-    if (c.room && c.room.host === c) c.room.locked = true;
+    if (c.room && c.room.host === c && !c.room.locked) { c.room.locked = true; roomChanged(c.room); }
   } else if (m.t === 'msg') {
     const r = c.room; if (!r) return;
     const snap = m.d && m.d.k === 's';
@@ -147,17 +152,110 @@ function quick(c, m) {
     const unl = Math.min(a.qUnl, b.qUnl);
     send(a, { t: 'joined', code: r.code, id: a.id, host: true, quick: true, unl, players: roster(r) });
     send(b, { t: 'joined', code: r.code, id: b.id, host: false, quick: true, unl, players: roster(r) });
-    broadcastRoster(r); log(`quick match ${r.code}: ${a.name} + ${b.name}`);
+    broadcastRoster(r); log(`quick match ${r.code}: ${a.name} + ${b.name}`); roomChanged(r);
   } else quickQ.forEach((q, i) => send(q, { t: 'queued', pos: i + 1, n: quickQ.length }));
 }
 function leave(c) {
   const r = c.room; if (!r) return; c.room = null;
   r.players = r.players.filter(p => p !== c);
-  if (r.host === c) { r.players.forEach(p => { p.room = null; send(p, { t: 'hostleft' }); }); rooms.delete(r.code); log(`room ${r.code} closed`); return; }
+  if (c.acct) acctChanged(c.acct);
+  if (r.host === c) { r.players.forEach(p => { p.room = null; send(p, { t: 'hostleft' }); }); rooms.delete(r.code); log(`room ${r.code} closed`); roomChanged(r); return; }
   r.players.forEach(p => send(p, { t: 'left', id: c.id }));
-  broadcastRoster(r);
+  broadcastRoster(r); roomChanged(r);
 }
-function drop(c) { if (!clients.has(c)) return; clients.delete(c); unqueue(c); leave(c); try { c.sock.destroy(); } catch (e) {} }
+function drop(c) { if (!clients.has(c)) return; clients.delete(c); unqueue(c); leave(c); presDrop(c); try { c.sock.destroy(); } catch (e) {} }
+
+// ---------- v0.8.5 friends presence ----------
+// pres: account id -> { socks: Set(presence sockets), code, name, friends: Map(friendId -> friendCode), last: 'status|room', inv: Map }
+// A co-op socket is linked to its account through the presence key (pk) the presence socket got in 'hi', so the server itself
+// knows who is in which room: status = 'lobby' (room open, joinable by friends), 'match' (room started), 'solo' (client says
+// it's in a solo run), 'online', or 'offline'. Room codes are only ever sent to that player's friends.
+const pres = new Map(), pkeys = new Map(), coopOf = new Map();
+const INV = { perTarget: 15e3, perMin: 12 };
+function linkAcct(c, pk) {
+  const id = pkeys.get(String(pk)); if (!id || c.acct === id) return;
+  if (c.acct) unlinkAcct(c);
+  c.acct = id; let s = coopOf.get(id); if (!s) coopOf.set(id, s = new Set()); s.add(c);
+}
+function unlinkAcct(c) { const id = c.acct; if (!id) return; c.acct = null; const s = coopOf.get(id); if (s) { s.delete(c); if (!s.size) coopOf.delete(id); } acctChanged(id); }
+function joinable(r) { return !!r && !r.locked && !r.quick && r.players.length < MAX_PLAYERS && rooms.get(r.code) === r; }
+function statusOf(id) {
+  const cs = coopOf.get(id);
+  if (cs) for (const c of cs) if (c.room) return c.room.locked ? { s: 'match' } : joinable(c.room) ? { s: 'lobby', room: c.room.code } : { s: 'match' };
+  const p = pres.get(id); if (!p || !p.socks.size) return { s: 'offline' };
+  for (const k of p.socks) if (k.activity === 'solo') return { s: 'solo' };
+  return { s: 'online' };
+}
+function notify(id, obj) { const p = pres.get(id); if (p) p.socks.forEach(k => send(k, obj)); }
+function acctChanged(id) {
+  const p = pres.get(id); if (!p) return; // only accounts with a presence socket are visible to friends
+  const st = statusOf(id), key = st.s + '|' + (st.room || ''); if (key === p.last) return; p.last = key;
+  for (const fid of p.friends.keys()) if (pres.has(fid)) notify(fid, { t: 'fp', code: p.code, s: st.s, ...(st.room ? { room: st.room } : {}) });
+  if (st.s === 'offline' && !p.socks.size) pres.delete(id);
+}
+function roomChanged(r) { r.players.forEach(p => { if (p.acct) acctChanged(p.acct); }); if (r.host && r.host.acct) acctChanged(r.host.acct); }
+async function loadFriends(id) {
+  const m = new Map();
+  for (const f of await store.getFriends(id)) { const a = await store.getAccount(f.id); if (a) m.set(f.id, await ensureFriendCode(store, a)); }
+  return m;
+}
+async function friendsChanged(a, b, added) {
+  for (const [x, y] of [[a, b], [b, a]]) {
+    const p = pres.get(x); if (!p) continue;
+    try { p.friends = await loadFriends(x); } catch (e) { if (!added) { for (const [fid] of p.friends) if (fid === y) p.friends.delete(fid); } }
+    notify(x, { t: 'fr' });
+  }
+  if (added) for (const [x, y] of [[a, b], [b, a]]) { const px = pres.get(x), py = pres.get(y); if (px && py) { const st = statusOf(y); notify(x, { t: 'fp', code: py.code, s: st.s, ...(st.room ? { room: st.room } : {}) }); } }
+}
+function profileChanged(id) { const p = pres.get(id); if (!p) return; store.getAccount(id).then(a => { if (a) p.name = a.name || 'Survivor'; }).catch(() => {}); for (const fid of p.friends.keys()) notify(fid, { t: 'fr' }); }
+async function presMsg(c, m) {
+  if (m.t === 'hello') {
+    if (c.pres || c.helloBusy) return; if ((c.hellos = (c.hellos || 0) + 1) > 5) { c.sock.destroy(); return; }
+    c.helloBusy = true; let a = null;
+    try { a = await checkToken(store, m.id, m.token); } catch (e) { a = null; }
+    c.helloBusy = false;
+    if (!clients.has(c)) return;
+    if (!a) return send(c, { t: 'hello_err', error: 'auth' });
+    let p = pres.get(a.id);
+    try {
+      const code = await ensureFriendCode(store, a);
+      if (!p) { p = { socks: new Set(), code, name: a.name || 'Survivor', friends: await loadFriends(a.id), last: '', inv: new Map(), invT: [] }; pres.set(a.id, p); }
+    } catch (e) { return send(c, { t: 'hello_err', error: 'busy' }); }
+    if (!clients.has(c)) { if (!p.socks.size) pres.delete(a.id); return; }
+    if (p.socks.size >= 4) { const old = p.socks.values().next().value; presDrop(old); try { old.sock.end(); } catch (e) {} } // a few devices/tabs per account
+    c.pres = a.id; c.activity = m.a === 'solo' ? 'solo' : 'menu'; c.pk = crypto.randomBytes(16).toString('hex'); pkeys.set(c.pk, a.id); p.socks.add(c);
+    const friends = [...p.friends].map(([fid, code]) => { const st = statusOf(fid); return { code, s: st.s, ...(st.room ? { room: st.room } : {}) }; });
+    send(c, { t: 'hi', code: p.code, pk: c.pk, friends });
+    acctChanged(a.id);
+    return;
+  }
+  if (!c.pres) return;
+  const id = c.pres, p = pres.get(id); if (!p) return;
+  if (m.t === 'hb') { const a = m.a === 'solo' ? 'solo' : 'menu'; if (a !== c.activity) { c.activity = a; acctChanged(id); } return; }
+  if (m.t === 'bye') { presDrop(c); return; }
+  if (m.t === 'invite') {
+    const to = String(m.to || '').toUpperCase(), now = Date.now();
+    if (!FCODE_RE.test(to)) return send(c, { t: 'inv_err', to: '', error: 'bad code' });
+    let fid = null; for (const [k, v] of p.friends) if (v === to) fid = k;
+    if (!fid) return send(c, { t: 'inv_err', to, error: 'not friends' });
+    const st = statusOf(id); if (st.s !== 'lobby') return send(c, { t: 'inv_err', to, error: 'Create a room first.' });
+    p.invT = p.invT.filter(t => now - t < 60e3);
+    if (p.invT.length >= INV.perMin || now - (p.inv.get(fid) || 0) < INV.perTarget) return send(c, { t: 'inv_err', to, error: 'Wait a few seconds before inviting again.' });
+    if (!pres.has(fid)) return send(c, { t: 'inv_err', to, error: 'offline' });
+    p.invT.push(now); p.inv.set(fid, now);
+    notify(fid, { t: 'inv', from: { code: p.code, name: cleanDisplayName(p.name) }, room: st.room }); // fixed-format invite: no free text
+    return send(c, { t: 'inv_ok', to });
+  }
+}
+function presDrop(c) {
+  if (c.acct) unlinkAcct(c);
+  const id = c.pres; if (!id) return; c.pres = null; if (c.pk) { pkeys.delete(c.pk); c.pk = null; }
+  const p = pres.get(id); if (!p) return; p.socks.delete(c);
+  if (!p.socks.size) { // last device went offline: tell friends, then forget the cache (coop links that used this pk stay until they leave)
+    const st = statusOf(id); if (st.s === 'offline') for (const fid of p.friends.keys()) if (pres.has(fid)) notify(fid, { t: 'fp', code: p.code, s: 'offline' });
+    if (st.s === 'offline') pres.delete(id); else { p.last = ''; acctChanged(id); }
+  } else acctChanged(id);
+}
 function log(s) { console.log(new Date().toISOString(), s); }
 // heartbeat: drop dead sockets, expire empty/stale rooms
 setInterval(() => {

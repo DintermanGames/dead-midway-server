@@ -10,6 +10,13 @@
 //   GET  /api/v1/board?b=d:2026-11-26&n=50 (auth optional) -> {top:[{name,score,meta,me}], total, me}
 //   POST /api/v1/a         {iid, sid, plat, ver, ev:[{n,k,v}]} -> anonymous analytics batch (no account id, no IP stored)
 //   GET  /api/v1/analytics/summary?days=7  header X-Admin-Key: $ADMIN_KEY -> aggregated counts (disabled when ADMIN_KEY is unset)
+// v0.8.5 friends (all auth). Players only ever see friend codes, display names, achievement counts and online status;
+// never account ids, IPs, emails or recovery codes. There is no chat: the only player-to-player message is a co-op invite (server.mjs).
+//   GET  /api/v1/friends                     -> {me:{code,name}, friends:[{code,name,ach,hero,since,s,room?}], incoming:[{code,name,ach,at}], outgoing:[{code,name,at}], limits}
+//   POST /api/v1/friends/add     {code}      -> {ok, state:'sent'|'friends'}   (if they already asked you, you become friends)
+//   POST /api/v1/friends/respond {code, accept}
+//   POST /api/v1/friends/remove  {code}      -> removes a friend, cancels your request or declines theirs
+//   POST /api/v1/profile         {name, ach, hero} -> display name + achievement count shown to friends
 // auth = header  Authorization: Bearer <id>.<token>   (only SHA-256 hashes of tokens and recovery codes are stored)
 import crypto from 'node:crypto';
 
@@ -21,6 +28,21 @@ export const newRecovery = () => rid(4) + '-' + rid(4) + '-' + rid(4);
 export const normRecovery = c => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 const cleanName = n => String(n || 'Survivor').replace(/[<>&"]/g, '').replace(/\s+/g, ' ').trim().slice(0, 14) || 'Survivor';
 const ID_RE = /^u_[a-z0-9]{12}$/, TOKEN_RE = /^[a-f0-9]{48}$/;
+// v0.8.5 friend codes: 6 characters from ALPHA (no 0/O/1/I/L look-alikes), shown as "K7M-2QX"
+export const FRIEND = { MAX_FRIENDS: 100, MAX_OUT: 30, MAX_IN: 100, ADD_PER_HOUR: 20, ADD_PER_HOUR_IP: 40 };
+export const FCODE_RE = /^[2-9A-HJKMNP-Z]{6}$/;
+export const normFriendCode = c => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^DM(?=[2-9A-Z]{6}$)/, '');
+export async function ensureFriendCode(store, a) {
+  if (a.fcode && FCODE_RE.test(a.fcode)) return a.fcode;
+  for (let i = 0; i < 12; i++) { const c = rid(6); if (await store.setFriendCode(a.id, c)) { a.fcode = c; return c; } }
+  throw new Error('could not assign a friend code');
+}
+export async function checkToken(store, id, token) {
+  if (!ID_RE.test(String(id || '')) || !TOKEN_RE.test(String(token || ''))) return null;
+  const a = await store.getAccount(id); return a && a.tokens.includes(sha(token)) ? a : null;
+}
+export const cleanDisplayName = n => String(n || 'Survivor').replace(/[<>&"]/g, '').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '').replace(/\s+/g, ' ').trim().slice(0, 14) || 'Survivor';
+function profOf(a) { try { const p = JSON.parse(a.prof || '{}'); return { ach: Math.max(0, Math.min(999, p.ach | 0)), hero: /^[a-z]{2,12}$/.test(p.hero || '') ? p.hero : '' }; } catch (e) { return { ach: 0, hero: '' }; } }
 
 // boards: "d:YYYY-MM-DD" (daily) or "w:YYYY-Www" (weekly). Only the current period (±1 for time zones) accepts scores.
 export function isoWeek(t) { const x0 = new Date(t), x = new Date(Date.UTC(x0.getUTCFullYear(), x0.getUTCMonth(), x0.getUTCDate())); const dn = x.getUTCDay() || 7; x.setUTCDate(x.getUTCDate() + 4 - dn); const y0 = Date.UTC(x.getUTCFullYear(), 0, 1); return x.getUTCFullYear() + '-W' + ('0' + Math.ceil(((x - y0) / DAY + 1) / 7)).slice(-2); }
@@ -31,13 +53,17 @@ export function boardOpen(b, now = Date.now()) {
 }
 const BOARD_RE = /^(d:\d{4}-\d{2}-\d{2}|w:\d{4}-W\d{2})$/;
 
-export function createApi({ store, version, originOk, ORIGINS, adminKey, log }) {
+export function createApi({ store, version, originOk, ORIGINS, adminKey, log, presence }) {
   const buckets = new Map();
-  function limited(req, kind, max, winMs) {
-    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
-    const k = kind + '|' + ip, now = Date.now(); let b = buckets.get(k);
+  const P = presence || { statusOf: () => ({ s: 'offline' }), friendsChanged: () => {}, requestsChanged: () => {}, profileChanged: () => {} };
+  function limitedKey(k, max, winMs) {
+    const now = Date.now(); let b = buckets.get(k);
     if (!b || now - b.t > winMs) { b = { t: now, n: 0 }; buckets.set(k, b); }
     return ++b.n > max;
+  }
+  function limited(req, kind, max, winMs) {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+    return limitedKey(kind + '|' + ip, max, winMs);
   }
   setInterval(() => { const now = Date.now(); for (const [k, b] of buckets) if (now - b.t > 3600e3) buckets.delete(k); }, 600e3).unref();
 
@@ -137,6 +163,67 @@ export function createApi({ store, version, originOk, ORIGINS, adminKey, log }) 
         const bd = await store.board(board, n, me);
         const strip = e => ({ name: e.name, score: e.score, meta: e.meta, me: !!me && e.id === me });
         return send(200, { board, top: bd.top.map(strip), total: bd.total, me: bd.me ? { rank: bd.me.rank, score: bd.me.score } : null });
+      }
+      if (url === '/api/v1/profile' && M === 'POST') { // v0.8.5 display name + achievement count shown to friends
+        const a = await auth(req); if (!a) return send(401, { error: 'auth' }); if (a.missing) return send(404, { error: 'no account', missing: true });
+        if (limited(req, 'prof', 30, 60e3)) return send(429, { error: 'slow down' });
+        const b = await body(req), name = cleanDisplayName(b.name);
+        const prof = JSON.stringify({ ach: Math.max(0, Math.min(999, Math.floor(+b.ach) || 0)), hero: /^[a-z]{2,12}$/.test(String(b.hero || '')) ? String(b.hero) : '' });
+        if (name !== a.name || prof !== (a.prof || '')) { a.name = name; a.prof = prof; await store.setProfile(a.id, name, prof); P.profileChanged(a.id); }
+        return send(200, { ok: true, name, code: await ensureFriendCode(store, a) });
+      }
+      if (url.startsWith('/api/v1/friends')) { // v0.8.5 friends list
+        const a = await auth(req); if (!a) return send(401, { error: 'auth' }); if (a.missing) return send(404, { error: 'no account', missing: true });
+        const code = await ensureFriendCode(store, a);
+        if (url === '/api/v1/friends' && M === 'GET') {
+          if (limited(req, 'frl', 60, 60e3)) return send(429, { error: 'slow down' });
+          const [fr, rq] = await Promise.all([store.getFriends(a.id), store.getRequests(a.id)]);
+          const look = async id => { const x = await store.getAccount(id); return x ? { x, code: await ensureFriendCode(store, x) } : null; };
+          const friends = [];
+          for (const f of fr) { const o = await look(f.id); if (!o) continue; const st = P.statusOf(f.id), pr = profOf(o.x); friends.push({ code: o.code, name: o.x.name || 'Survivor', ach: pr.ach, hero: pr.hero, since: f.since, s: st.s, ...(st.room ? { room: st.room } : {}) }); }
+          const incoming = [], outgoing = [];
+          for (const r of rq.incoming) { const o = await look(r.id); if (o) incoming.push({ code: o.code, name: o.x.name || 'Survivor', ach: profOf(o.x).ach, at: r.at }); }
+          for (const r of rq.outgoing) { const o = await look(r.id); if (o) outgoing.push({ code: o.code, name: o.x.name || 'Survivor', at: r.at }); }
+          const rank = { lobby: 0, match: 1, solo: 2, online: 3, offline: 4 };
+          friends.sort((x, y) => (rank[x.s] - rank[y.s]) || x.name.localeCompare(y.name));
+          return send(200, { me: { code, name: a.name || 'Survivor' }, friends, incoming, outgoing, limits: { friends: FRIEND.MAX_FRIENDS } });
+        }
+        if (M !== 'POST') return send(404, { error: 'not found' });
+        const b = await body(req), other = normFriendCode(b.code);
+        if (url === '/api/v1/friends/add') {
+          // every attempt counts (valid or not) so friend codes can't be guessed by brute force
+          if (limitedKey('fadd|' + a.id, FRIEND.ADD_PER_HOUR, 3600e3) || limited(req, 'fadd', FRIEND.ADD_PER_HOUR_IP, 3600e3)) return send(429, { error: 'Too many friend requests. Try again later.' });
+          if (!FCODE_RE.test(other)) return send(400, { error: 'Friend codes are 6 letters and numbers.' });
+          if (other === code) return send(400, { error: "That's your own code." });
+          const oid = await store.findFriendCode(other); if (!oid) return send(404, { error: 'No player has that friend code.' });
+          if (await store.areFriends(a.id, oid)) return send(200, { ok: true, state: 'friends' });
+          const mine = await store.getFriends(a.id); if (mine.length >= FRIEND.MAX_FRIENDS) return send(409, { error: 'Your friends list is full.' });
+          if (await store.hasRequest(oid, a.id)) { // they already asked: accept
+            const theirs = await store.getFriends(oid); if (theirs.length >= FRIEND.MAX_FRIENDS) return send(409, { error: "That player's friends list is full." });
+            await store.addFriend(a.id, oid); P.friendsChanged(a.id, oid, true); return send(200, { ok: true, state: 'friends' });
+          }
+          const rq = await store.getRequests(a.id); if (rq.outgoing.length >= FRIEND.MAX_OUT && !rq.outgoing.some(r => r.id === oid)) return send(409, { error: 'Too many pending requests. Cancel some first.' });
+          const trq = await store.getRequests(oid); if (trq.incoming.length >= FRIEND.MAX_IN) return send(409, { error: "That player can't take more requests right now." });
+          await store.addRequest(a.id, oid); P.requestsChanged(oid); return send(200, { ok: true, state: 'sent' });
+        }
+        if (!FCODE_RE.test(other)) return send(400, { error: 'bad code' });
+        const oid = await store.findFriendCode(other); if (!oid) return send(404, { error: 'No player has that friend code.' });
+        if (url === '/api/v1/friends/respond') {
+          if (!(await store.hasRequest(oid, a.id))) return send(404, { error: 'That request is gone.' });
+          if (b.accept) {
+            const [m1, m2] = await Promise.all([store.getFriends(a.id), store.getFriends(oid)]);
+            if (m1.length >= FRIEND.MAX_FRIENDS || m2.length >= FRIEND.MAX_FRIENDS) return send(409, { error: 'Friends list is full.' });
+            await store.addFriend(a.id, oid); P.friendsChanged(a.id, oid, true); return send(200, { ok: true, state: 'friends' });
+          }
+          await store.delRequest(oid, a.id); P.requestsChanged(a.id); return send(200, { ok: true, state: 'declined' });
+        }
+        if (url === '/api/v1/friends/remove') {
+          const was = await store.areFriends(a.id, oid);
+          await store.removeFriend(a.id, oid); const c1 = await store.delRequest(a.id, oid), c2 = await store.delRequest(oid, a.id);
+          if (was) P.friendsChanged(a.id, oid, false); else if (c1 || c2) { P.requestsChanged(oid); P.requestsChanged(a.id); }
+          return send(200, { ok: true, state: 'removed' });
+        }
+        return send(404, { error: 'not found' });
       }
       if (url === '/api/v1/a' && M === 'POST') {
         if (limited(req, 'an', 60, 60e3)) return send(429, { error: 'slow down' });

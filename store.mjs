@@ -1,4 +1,4 @@
-// store.mjs — v0.8.0 persistence for accounts, cloud saves, leaderboards and analytics.
+// store.mjs — v0.8.0 persistence for accounts, cloud saves, leaderboards and analytics (+ v0.8.5 friend codes, friends, friend requests).
 // Picks a backend at startup:
 //   DATABASE_URL set  -> Postgres (via the `pg` package, vendored in node_modules so Render needs no build step)
 //   otherwise         -> in-memory, optionally snapshotted to DATA_DIR/store.json (NOT durable on Render Free:
@@ -9,17 +9,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const DAY = 86400000;
-export const RETAIN = { eventsDays: 90, dailyBoardDays: 14, weeklyBoardWeeks: 10 };
+export const RETAIN = { eventsDays: 90, dailyBoardDays: 14, weeklyBoardWeeks: 10, friendRequestDays: 30 };
 
 // ---------------- memory / file store ----------------
 export class MemStore {
   constructor(dir) {
     this.kind = dir ? 'file' : 'memory'; this.file = dir ? path.join(dir, 'store.json') : null; this.dirty = false;
     this.acc = new Map(); this.rec = new Map(); this.saves = new Map(); this.boards = new Map(); this.events = [];
+    this.fcodes = new Map(); this.friends = new Map(); this.freq = new Map(); // v0.8.5: code -> id, id -> Map(friendId -> since), 'src|dst' -> at
     if (this.file && fs.existsSync(this.file)) {
       try {
         const j = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-        for (const a of j.acc || []) { this.acc.set(a.id, a); if (a.rec) this.rec.set(a.rec, a.id); }
+        for (const a of j.acc || []) { this.acc.set(a.id, a); if (a.rec) this.rec.set(a.rec, a.id); if (a.fcode) this.fcodes.set(a.fcode, a.id); }
+        for (const [a, b, since] of j.friends || []) this._link(a, b, since);
+        for (const [k, at] of j.freq || []) this.freq.set(k, at);
         for (const [k, v] of j.saves || []) this.saves.set(k, v);
         for (const [b, rows] of j.boards || []) this.boards.set(b, new Map(rows));
         this.events = j.events || [];
@@ -30,14 +33,43 @@ export class MemStore {
   async init() { return this; }
   flush() {
     if (!this.file || !this.dirty) return; this.dirty = false;
-    const j = { acc: [...this.acc.values()], saves: [...this.saves], boards: [...this.boards].map(([b, m]) => [b, [...m]]), events: this.events };
+    const fr = []; for (const [a, m] of this.friends) for (const [b, since] of m) if (a < b) fr.push([a, b, since]);
+    const j = { acc: [...this.acc.values()], saves: [...this.saves], boards: [...this.boards].map(([b, m]) => [b, [...m]]), events: this.events, friends: fr, freq: [...this.freq] };
     try { fs.writeFileSync(this.file + '.tmp', JSON.stringify(j)); fs.renameSync(this.file + '.tmp', this.file); } catch (e) { console.log('store flush failed', e.message); }
   }
   touch() { this.dirty = true; }
   async getAccount(id) { return this.acc.get(id) || null; }
-  async putAccount(a) { const old = this.acc.get(a.id); if (old && old.rec && old.rec !== a.rec) this.rec.delete(old.rec); this.acc.set(a.id, a); if (a.rec) this.rec.set(a.rec, a.id); this.touch(); }
+  async putAccount(a) {
+    const old = this.acc.get(a.id); if (old && old.rec && old.rec !== a.rec) this.rec.delete(old.rec);
+    if (old && old.fcode && !a.fcode) a.fcode = old.fcode; if (old && old.prof && !a.prof) a.prof = old.prof; // like the Postgres COALESCE
+    this.acc.set(a.id, a); if (a.rec) this.rec.set(a.rec, a.id); this.touch();
+  }
   async findRecovery(h) { return this.rec.get(h) || null; }
-  async deleteAccount(id) { const a = this.acc.get(id); if (a && a.rec) this.rec.delete(a.rec); this.acc.delete(id); this.saves.delete(id); for (const m of this.boards.values()) m.delete(id); this.touch(); }
+  async deleteAccount(id) {
+    const a = this.acc.get(id); if (a && a.rec) this.rec.delete(a.rec); if (a && a.fcode) this.fcodes.delete(a.fcode);
+    this.acc.delete(id); this.saves.delete(id); for (const m of this.boards.values()) m.delete(id);
+    for (const b of [...(this.friends.get(id) || new Map()).keys()]) this._unlink(id, b); this.friends.delete(id);
+    for (const k of [...this.freq.keys()]) { const [x, y] = k.split('|'); if (x === id || y === id) this.freq.delete(k); }
+    this.touch();
+  }
+  // ---- v0.8.5 friends ----
+  _link(a, b, since) { for (const [x, y] of [[a, b], [b, a]]) { let m = this.friends.get(x); if (!m) this.friends.set(x, m = new Map()); m.set(y, since); } }
+  _unlink(a, b) { for (const [x, y] of [[a, b], [b, a]]) { const m = this.friends.get(x); if (m) { m.delete(y); if (!m.size) this.friends.delete(x); } } }
+  async setFriendCode(id, code) { if (this.fcodes.has(code)) return false; const a = this.acc.get(id); if (!a) return false; if (a.fcode) this.fcodes.delete(a.fcode); a.fcode = code; this.fcodes.set(code, id); this.touch(); return true; }
+  async findFriendCode(code) { return this.fcodes.get(code) || null; }
+  async setProfile(id, name, prof) { const a = this.acc.get(id); if (!a) return; a.name = name; a.prof = prof; this.touch(); }
+  async getFriends(id) { return [...(this.friends.get(id) || new Map())].map(([fid, since]) => ({ id: fid, since })); }
+  async areFriends(a, b) { const m = this.friends.get(a); return !!(m && m.has(b)); }
+  async addFriend(a, b, since = Date.now()) { this._link(a, b, since); this.freq.delete(a + '|' + b); this.freq.delete(b + '|' + a); this.touch(); }
+  async removeFriend(a, b) { this._unlink(a, b); this.touch(); }
+  async addRequest(src, dst, at = Date.now()) { this.freq.set(src + '|' + dst, at); this.touch(); }
+  async delRequest(src, dst) { const had = this.freq.delete(src + '|' + dst); if (had) this.touch(); return had; }
+  async hasRequest(src, dst) { return this.freq.has(src + '|' + dst); }
+  async getRequests(id) {
+    const incoming = [], outgoing = [];
+    for (const [k, at] of this.freq) { const [x, y] = k.split('|'); if (y === id) incoming.push({ id: x, at }); else if (x === id) outgoing.push({ id: y, at }); }
+    return { incoming, outgoing };
+  }
   async getSave(id) { return this.saves.get(id) || null; }
   async putSave(id, s) { this.saves.set(id, s); this.touch(); }
   async putScore(board, id, e) {
@@ -60,9 +92,10 @@ export class MemStore {
     const cut = new Date(now - RETAIN.eventsDays * DAY).toISOString().slice(0, 10);
     this.events = this.events.filter(e => e.day >= cut);
     for (const b of [...this.boards.keys()]) if (boardExpired(b, now)) this.boards.delete(b);
+    for (const [k, at] of [...this.freq]) if (now - at > RETAIN.friendRequestDays * DAY) this.freq.delete(k);
     this.touch();
   }
-  async stats() { return { accounts: this.acc.size, saves: this.saves.size, boards: this.boards.size, events: this.events.length }; }
+  async stats() { let f = 0; for (const m of this.friends.values()) f += m.size; return { accounts: this.acc.size, saves: this.saves.size, boards: this.boards.size, events: this.events.length, friendships: f / 2, friendRequests: this.freq.size }; }
   async close() { this.flush(); clearInterval(this.timer); }
 }
 
@@ -104,13 +137,33 @@ export class PgStore {
       CREATE TABLE IF NOT EXISTS dm_scores (board text, id text, name text, score integer, meta text, at bigint, PRIMARY KEY (board, id));
       CREATE INDEX IF NOT EXISTS dm_scores_rank ON dm_scores (board, score DESC);
       CREATE TABLE IF NOT EXISTS dm_events (day text, n text, k text, v double precision, iid text, sid text, plat text, ver text, at bigint);
-      CREATE INDEX IF NOT EXISTS dm_events_day ON dm_events (day);`);
+      CREATE INDEX IF NOT EXISTS dm_events_day ON dm_events (day);
+      ALTER TABLE dm_accounts ADD COLUMN IF NOT EXISTS fcode text UNIQUE;
+      ALTER TABLE dm_accounts ADD COLUMN IF NOT EXISTS prof text;
+      CREATE TABLE IF NOT EXISTS dm_friends (a text, b text, since bigint, PRIMARY KEY (a, b));
+      CREATE TABLE IF NOT EXISTS dm_freq (src text, dst text, at bigint, PRIMARY KEY (src, dst));
+      CREATE INDEX IF NOT EXISTS dm_freq_dst ON dm_freq (dst);`);
     return this;
   }
   q(sql, args) { return this.pool.query(sql, args); }
-  async getAccount(id) { const r = await this.q('SELECT * FROM dm_accounts WHERE id=$1', [id]); const a = r.rows[0]; return a ? { id: a.id, tokens: JSON.parse(a.tokens), rec: a.rec, name: a.name, created: +a.created } : null; }
-  async putAccount(a) { await this.q('INSERT INTO dm_accounts (id,tokens,rec,name,created) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO UPDATE SET tokens=EXCLUDED.tokens, rec=EXCLUDED.rec, name=EXCLUDED.name', [a.id, JSON.stringify(a.tokens), a.rec || null, a.name || '', a.created]); }
-  async deleteAccount(id) { await this.q('DELETE FROM dm_scores WHERE id=$1', [id]); await this.q('DELETE FROM dm_saves WHERE id=$1', [id]); await this.q('DELETE FROM dm_accounts WHERE id=$1', [id]); }
+  async getAccount(id) { const r = await this.q('SELECT * FROM dm_accounts WHERE id=$1', [id]); const a = r.rows[0]; return a ? { id: a.id, tokens: JSON.parse(a.tokens), rec: a.rec, name: a.name, created: +a.created, fcode: a.fcode || null, prof: a.prof || null } : null; }
+  async putAccount(a) { await this.q('INSERT INTO dm_accounts (id,tokens,rec,name,created,fcode,prof) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO UPDATE SET tokens=EXCLUDED.tokens, rec=EXCLUDED.rec, name=EXCLUDED.name, fcode=COALESCE(EXCLUDED.fcode, dm_accounts.fcode), prof=COALESCE(EXCLUDED.prof, dm_accounts.prof)', [a.id, JSON.stringify(a.tokens), a.rec || null, a.name || '', a.created, a.fcode || null, a.prof || null]); }
+  async deleteAccount(id) { await this.q('DELETE FROM dm_scores WHERE id=$1', [id]); await this.q('DELETE FROM dm_saves WHERE id=$1', [id]); await this.q('DELETE FROM dm_friends WHERE a=$1 OR b=$1', [id]); await this.q('DELETE FROM dm_freq WHERE src=$1 OR dst=$1', [id]); await this.q('DELETE FROM dm_accounts WHERE id=$1', [id]); }
+  // ---- v0.8.5 friends ----
+  async setFriendCode(id, code) { try { const r = await this.q('UPDATE dm_accounts SET fcode=$2 WHERE id=$1', [id, code]); return r.rowCount === 1; } catch (e) { if (e.code === '23505') return false; throw e; } }
+  async findFriendCode(code) { const r = await this.q('SELECT id FROM dm_accounts WHERE fcode=$1', [code]); return r.rows[0] ? r.rows[0].id : null; }
+  async setProfile(id, name, prof) { await this.q('UPDATE dm_accounts SET name=$2, prof=$3 WHERE id=$1', [id, name, prof]); }
+  async getFriends(id) { return (await this.q('SELECT b, since FROM dm_friends WHERE a=$1', [id])).rows.map(r => ({ id: r.b, since: +r.since })); }
+  async areFriends(a, b) { return (await this.q('SELECT 1 FROM dm_friends WHERE a=$1 AND b=$2', [a, b])).rowCount > 0; }
+  async addFriend(a, b, since = Date.now()) { await this.q('INSERT INTO dm_friends (a,b,since) VALUES ($1,$2,$3),($2,$1,$3) ON CONFLICT DO NOTHING', [a, b, since]); await this.q('DELETE FROM dm_freq WHERE (src=$1 AND dst=$2) OR (src=$2 AND dst=$1)', [a, b]); }
+  async removeFriend(a, b) { await this.q('DELETE FROM dm_friends WHERE (a=$1 AND b=$2) OR (a=$2 AND b=$1)', [a, b]); }
+  async addRequest(src, dst, at = Date.now()) { await this.q('INSERT INTO dm_freq (src,dst,at) VALUES ($1,$2,$3) ON CONFLICT (src,dst) DO UPDATE SET at=EXCLUDED.at', [src, dst, at]); }
+  async delRequest(src, dst) { return (await this.q('DELETE FROM dm_freq WHERE src=$1 AND dst=$2', [src, dst])).rowCount > 0; }
+  async hasRequest(src, dst) { return (await this.q('SELECT 1 FROM dm_freq WHERE src=$1 AND dst=$2', [src, dst])).rowCount > 0; }
+  async getRequests(id) {
+    const r = await this.q('SELECT src, dst, at FROM dm_freq WHERE src=$1 OR dst=$1', [id]);
+    return { incoming: r.rows.filter(x => x.dst === id).map(x => ({ id: x.src, at: +x.at })), outgoing: r.rows.filter(x => x.src === id).map(x => ({ id: x.dst, at: +x.at })) };
+  }
   async findRecovery(h) { const r = await this.q('SELECT id FROM dm_accounts WHERE rec=$1', [h]); return r.rows[0] ? r.rows[0].id : null; }
   async getSave(id) { const r = await this.q('SELECT * FROM dm_saves WHERE id=$1', [id]); const s = r.rows[0]; return s ? { data: s.data, savedAt: +s.saved_at, progress: s.progress, rev: s.rev, updated: +s.updated } : null; }
   async putSave(id, s) { await this.q('INSERT INTO dm_saves (id,data,saved_at,progress,rev,updated) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data, saved_at=EXCLUDED.saved_at, progress=EXCLUDED.progress, rev=EXCLUDED.rev, updated=EXCLUDED.updated', [id, s.data, s.savedAt, s.progress, s.rev, s.updated]); }
@@ -145,8 +198,9 @@ export class PgStore {
     await this.q('DELETE FROM dm_events WHERE day < $1', [cut]);
     const boards = (await this.q('SELECT DISTINCT board FROM dm_scores')).rows.map(r => r.board).filter(b => boardExpired(b, now));
     if (boards.length) await this.q('DELETE FROM dm_scores WHERE board = ANY($1)', [boards]);
+    await this.q('DELETE FROM dm_freq WHERE at < $1', [now - RETAIN.friendRequestDays * DAY]);
   }
-  async stats() { const r = await this.q('SELECT (SELECT count(*) FROM dm_accounts) a, (SELECT count(*) FROM dm_saves) s, (SELECT count(DISTINCT board) FROM dm_scores) b, (SELECT count(*) FROM dm_events) e'); const x = r.rows[0]; return { accounts: +x.a, saves: +x.s, boards: +x.b, events: +x.e }; }
+  async stats() { const r = await this.q('SELECT (SELECT count(*) FROM dm_accounts) a, (SELECT count(*) FROM dm_saves) s, (SELECT count(DISTINCT board) FROM dm_scores) b, (SELECT count(*) FROM dm_events) e, (SELECT count(*) FROM dm_friends) f, (SELECT count(*) FROM dm_freq) fr'); const x = r.rows[0]; return { accounts: +x.a, saves: +x.s, boards: +x.b, events: +x.e, friendships: +x.f / 2, friendRequests: +x.fr }; }
   async close() { try { await this.pool.end(); } catch (e) {} }
 }
 
