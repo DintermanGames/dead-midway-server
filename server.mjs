@@ -80,6 +80,10 @@ const server = http.createServer((req, res) => {
   if (req.method === 'OPTIONS') { res.writeHead(204, { ...cors, 'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, Authorization', 'Access-Control-Max-Age': '600' }); return res.end(); }
   if (url.startsWith('/admin/gmail/')) return adminGmail(req, res, url);
   if (url.startsWith('/api/')) return api(req, res, url, cors); // v0.8.0: accounts, cloud save, events/leaderboards, analytics
+  if ((req.method === 'GET' || req.method === 'HEAD') && (url === '/privacy' || url === '/privacy/' || (STATIC_OFF && url === '/'))) { // v0.9.3 homepage + privacy policy (OAuth consent screen links)
+    const f = path.join(path.dirname(new URL(import.meta.url).pathname), 'pages', url === '/' ? 'index.html' : 'privacy.html');
+    return fs.readFile(f, (err, data) => { if (err) { res.writeHead(500, { 'Content-Type': 'text/plain' }); return res.end('page missing'); } res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' }); res.end(req.method === 'HEAD' ? undefined : data); });
+  }
   if (STATIC_OFF) { res.writeHead(url === '/' ? 200 : 404, { 'Content-Type': 'text/plain', ...cors }); return res.end(url === '/' ? 'Dead Midway co-op server ' + VERSION + ' is running. WebSocket endpoint: /ws' : 'not found'); }
   let p = path.join(ROOT, url);
   if (!p.startsWith(ROOT)) { res.writeHead(403); return res.end(); }
