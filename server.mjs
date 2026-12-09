@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { openStore } from './store.mjs';
+import * as Mail from './mail.mjs';
 import { createApi, checkToken, ensureFriendCode, cleanDisplayName, FCODE_RE } from './api.mjs';
 
 const PORT = +(process.env.PORT || 8787);
@@ -24,12 +25,52 @@ const MAX_PLAYERS = 4, MAX_MSG = 512 * 1024, MAX_BUFFER = 1.5 * 1024 * 1024;
 const STATIC_OFF = String(process.env.STATIC_DIR || '').toLowerCase() === 'none' || !fs.existsSync(ROOT);
 const ORIGINS = String(process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim().replace(/\/$/, '')).filter(Boolean);
 const MAX_CLIENTS = +(process.env.MAX_CLIENTS || 400), MAX_ROOMS = +(process.env.MAX_ROOMS || 150), MSG_PER_SEC = 120;
-const VERSION = '0.9.2', started = Date.now();
+const VERSION = '0.9.3', started = Date.now();
 const store = await openStore();
+await Mail.init(store);
 const presence = { statusOf: id => statusOf(id), friendsChanged: (a, b, added) => friendsChanged(a, b, added), requestsChanged: id => notify(id, { t: 'fr' }), profileChanged: id => profileChanged(id) };
 const api = createApi({ store, version: VERSION, originOk, ORIGINS, adminKey: process.env.ADMIN_KEY || '', log: s => log(s), presence });
 function originOk(o) { return !ORIGINS.length || (o && ORIGINS.includes(String(o).replace(/\/$/, ''))); }
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.webp': 'image/webp', '.mp3': 'audio/mpeg', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml' };
+
+
+// ---------- v0.9.3 one-time Gmail connect (password-reset email over the Gmail API / HTTPS) ----------
+// GET /admin/gmail/connect?key=GMAIL_CONNECT_KEY  -> redirects to Google; sign in as the sender account and approve "send email".
+// GET /admin/gmail/callback                        -> Google redirects back here; the refresh token is saved in the database.
+// GET /admin/gmail/status?key=...                  -> what is configured.   GET /admin/gmail/test?key=...[&to=addr] -> sends a test email.
+const CONNECT_KEY = (process.env.GMAIL_CONNECT_KEY || '').trim();
+const admHits = new Map();
+function admLimited(req) { const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim(), now = Date.now(); let b = admHits.get(ip); if (!b || now - b.t > 600e3) admHits.set(ip, b = { t: now, n: 0 }); return ++b.n > 30; }
+function keyOk(k) { k = String(k || ''); return !!CONNECT_KEY && k.length === CONNECT_KEY.length && crypto.timingSafeEqual(Buffer.from(k), Buffer.from(CONNECT_KEY)); }
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+function page(res, code, title, msg) { res.writeHead(code, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' }); res.end('<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>' + esc(title) + '</title><body style="font-family:system-ui;max-width:32em;margin:3em auto;padding:0 1em"><h2>' + esc(title) + '</h2><p>' + esc(msg) + '</p>'); }
+async function adminGmail(req, res, url) {
+  const q = new URL(req.url, 'http://x').searchParams;
+  if (!CONNECT_KEY) return page(res, 404, 'Not enabled', 'Set GMAIL_CONNECT_KEY on the server to enable this.');
+  if (admLimited(req)) return page(res, 429, 'Slow down', 'Too many tries. Wait a few minutes.');
+  try {
+    if (url === '/admin/gmail/callback') {
+      if (!Mail.checkState(CONNECT_KEY, q.get('state'))) return page(res, 400, 'Link expired', 'Start again from the connect link.');
+      if (q.get('error')) return page(res, 400, 'Not connected', 'Google said: ' + String(q.get('error')).slice(0, 80));
+      const r = await Mail.completeConnect(String(q.get('code') || ''));
+      if (!r.ok) { log('gmail connect failed: ' + r.error); return page(res, 400, 'Not connected', r.error); }
+      log('gmail connected for ' + r.email);
+      return page(res, 200, 'Gmail connected', 'Password-reset emails will now be sent from ' + r.email + '. You can close this page.');
+    }
+    if (!keyOk(q.get('key'))) return page(res, 401, 'Not allowed', 'Wrong or missing key.');
+    if (url === '/admin/gmail/connect') {
+      if (!Mail.oauthReady()) return page(res, 503, 'Google client not set', 'Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET on the server first.');
+      res.writeHead(302, { Location: Mail.authUrl(Mail.makeState(CONNECT_KEY)), 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' }); return res.end();
+    }
+    if (url === '/admin/gmail/status') { res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); return res.end(JSON.stringify(await Mail.status())); }
+    if (url === '/admin/gmail/test') {
+      if (!Mail.gmailReady()) return page(res, 409, 'Not connected', 'Run the connect link first.');
+      const to = String(q.get('to') || Mail.SENDER()), m = await Mail.send(to, 'Dead Midway test email', 'This is a test email from the Dead Midway server. Password-reset emails are working.\n');
+      return page(res, m.sent ? 200 : 502, m.sent ? 'Test email sent' : 'Send failed', m.sent ? 'Sent to ' + to : 'Reason: ' + (m.reason || 'unknown') + ' (see server logs).');
+    }
+    return page(res, 404, 'Not found', '');
+  } catch (e) { log('admin gmail error: ' + (e && e.message)); return page(res, 500, 'Error', 'Something went wrong. See server logs.'); }
+}
 
 // ---------- static files ----------
 const server = http.createServer((req, res) => {
@@ -37,6 +78,7 @@ const server = http.createServer((req, res) => {
   const cors = { 'Access-Control-Allow-Origin': ORIGINS.length ? (originOk(req.headers.origin) ? req.headers.origin : 'null') : '*', 'Vary': 'Origin' };
   if (url === '/healthz') { res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...cors }); return res.end(JSON.stringify({ ok: true, version: VERSION, rooms: rooms.size, clients: clients.size, queue: quickQ.length, online: pres.size, store: store.kind + (store.degraded ? ' (' + store.degraded + ')' : ''), uptime: Math.round((Date.now() - started) / 1000) })); }
   if (req.method === 'OPTIONS') { res.writeHead(204, { ...cors, 'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, Authorization', 'Access-Control-Max-Age': '600' }); return res.end(); }
+  if (url.startsWith('/admin/gmail/')) return adminGmail(req, res, url);
   if (url.startsWith('/api/')) return api(req, res, url, cors); // v0.8.0: accounts, cloud save, events/leaderboards, analytics
   if (STATIC_OFF) { res.writeHead(url === '/' ? 200 : 404, { 'Content-Type': 'text/plain', ...cors }); return res.end(url === '/' ? 'Dead Midway co-op server ' + VERSION + ' is running. WebSocket endpoint: /ws' : 'not found'); }
   let p = path.join(ROOT, url);

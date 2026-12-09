@@ -16,13 +16,14 @@ export class MemStore {
   constructor(dir) {
     this.kind = dir ? 'file' : 'memory'; this.file = dir ? path.join(dir, 'store.json') : null; this.dirty = false;
     this.acc = new Map(); this.rec = new Map(); this.saves = new Map(); this.boards = new Map(); this.events = [];
-    this.fcodes = new Map(); this.friends = new Map(); this.freq = new Map(); this.emails = new Map(); // v0.8.5 friends; v0.9.1 email -> id
+    this.kv = new Map(); this.fcodes = new Map(); this.friends = new Map(); this.freq = new Map(); this.emails = new Map(); // v0.8.5 friends; v0.9.1 email -> id
     if (this.file && fs.existsSync(this.file)) {
       try {
         const j = JSON.parse(fs.readFileSync(this.file, 'utf8'));
         for (const a of j.acc || []) { this.acc.set(a.id, a); if (a.rec) this.rec.set(a.rec, a.id); if (a.fcode) this.fcodes.set(a.fcode, a.id); if (a.email) this.emails.set(a.email, a.id); }
         for (const [a, b, since] of j.friends || []) this._link(a, b, since);
         for (const [k, at] of j.freq || []) this.freq.set(k, at);
+        for (const [k, v] of j.kv || []) this.kv.set(k, v);
         for (const [k, v] of j.saves || []) this.saves.set(k, v);
         for (const [b, rows] of j.boards || []) this.boards.set(b, new Map(rows));
         this.events = j.events || [];
@@ -34,7 +35,7 @@ export class MemStore {
   flush() {
     if (!this.file || !this.dirty) return; this.dirty = false;
     const fr = []; for (const [a, m] of this.friends) for (const [b, since] of m) if (a < b) fr.push([a, b, since]);
-    const j = { acc: [...this.acc.values()], saves: [...this.saves], boards: [...this.boards].map(([b, m]) => [b, [...m]]), events: this.events, friends: fr, freq: [...this.freq] };
+    const j = { acc: [...this.acc.values()], saves: [...this.saves], boards: [...this.boards].map(([b, m]) => [b, [...m]]), events: this.events, friends: fr, freq: [...this.freq], kv: [...this.kv] };
     try { fs.writeFileSync(this.file + '.tmp', JSON.stringify(j)); fs.renameSync(this.file + '.tmp', this.file); } catch (e) { console.log('store flush failed', e.message); }
   }
   touch() { this.dirty = true; }
@@ -46,6 +47,8 @@ export class MemStore {
     if (old && old.email && old.email !== a.email) this.emails.delete(old.email);
     this.acc.set(a.id, a); if (a.rec) this.rec.set(a.rec, a.id); if (a.email) this.emails.set(a.email, a.id); this.touch();
   }
+  async getKV(k) { return this.kv.has(k) ? this.kv.get(k) : null; }
+  async setKV(k, v) { if (v == null) this.kv.delete(k); else this.kv.set(k, String(v)); this.touch(); }
   async findByEmail(email) { const id = this.emails.get(email); return id ? (this.acc.get(id) || null) : null; }
   async findRecovery(h) { return this.rec.get(h) || null; }
   async deleteAccount(id) {
@@ -147,6 +150,7 @@ export class PgStore {
       ALTER TABLE dm_accounts ADD COLUMN IF NOT EXISTS phash text;
       ALTER TABLE dm_accounts ADD COLUMN IF NOT EXISTS reset_h text;
       ALTER TABLE dm_accounts ADD COLUMN IF NOT EXISTS reset_exp bigint;
+      CREATE TABLE IF NOT EXISTS dm_kv (k text PRIMARY KEY, v text, updated bigint);
       CREATE TABLE IF NOT EXISTS dm_friends (a text, b text, since bigint, PRIMARY KEY (a, b));
       CREATE TABLE IF NOT EXISTS dm_freq (src text, dst text, at bigint, PRIMARY KEY (src, dst));
       CREATE INDEX IF NOT EXISTS dm_freq_dst ON dm_freq (dst);`);
@@ -198,6 +202,8 @@ export class PgStore {
     rows.forEach((e, i) => { const b = i * 9; vals.push(`($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9})`); args.push(e.day, e.n, e.k, e.v, e.iid, e.sid, e.plat, e.ver, e.at); });
     await this.q('INSERT INTO dm_events (day,n,k,v,iid,sid,plat,ver,at) VALUES ' + vals.join(','), args);
   }
+  async getKV(k) { const r = await this.q('SELECT v FROM dm_kv WHERE k=$1', [k]); return r.rows[0] ? r.rows[0].v : null; }
+  async setKV(k, v) { if (v == null) await this.q('DELETE FROM dm_kv WHERE k=$1', [k]); else await this.q('INSERT INTO dm_kv (k,v,updated) VALUES ($1,$2,$3) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, updated=EXCLUDED.updated', [k, String(v), Date.now()]); }
   async summary(sinceDay) {
     const r = await this.q('SELECT day,n,k,v,iid,sid FROM dm_events WHERE day >= $1 LIMIT 500000', [sinceDay]);
     return summarize(r.rows.map(x => ({ ...x, v: x.v == null ? 0 : +x.v })));
