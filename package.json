@@ -1,6 +1,6 @@
 {
   "name": "zombie-survivors-coop-server",
-  "version": "0.8.5",
+  "version": "0.9.1",
   "private": true,
   "type": "module",
   "description": "Static host + WebSocket room relay for Dead Midway online co-op (+ accounts, cloud saves, events, quick match, analytics).",
@@ -11,6 +11,8 @@
     "start": "node server.mjs"
   },
   "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "nodemailer": "^10.6.3",
     "pg": "^8.23.1"
   }
 }

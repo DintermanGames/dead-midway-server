@@ -16,11 +16,11 @@ export class MemStore {
   constructor(dir) {
     this.kind = dir ? 'file' : 'memory'; this.file = dir ? path.join(dir, 'store.json') : null; this.dirty = false;
     this.acc = new Map(); this.rec = new Map(); this.saves = new Map(); this.boards = new Map(); this.events = [];
-    this.fcodes = new Map(); this.friends = new Map(); this.freq = new Map(); // v0.8.5: code -> id, id -> Map(friendId -> since), 'src|dst' -> at
+    this.fcodes = new Map(); this.friends = new Map(); this.freq = new Map(); this.emails = new Map(); // v0.8.5 friends; v0.9.1 email -> id
     if (this.file && fs.existsSync(this.file)) {
       try {
         const j = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-        for (const a of j.acc || []) { this.acc.set(a.id, a); if (a.rec) this.rec.set(a.rec, a.id); if (a.fcode) this.fcodes.set(a.fcode, a.id); }
+        for (const a of j.acc || []) { this.acc.set(a.id, a); if (a.rec) this.rec.set(a.rec, a.id); if (a.fcode) this.fcodes.set(a.fcode, a.id); if (a.email) this.emails.set(a.email, a.id); }
         for (const [a, b, since] of j.friends || []) this._link(a, b, since);
         for (const [k, at] of j.freq || []) this.freq.set(k, at);
         for (const [k, v] of j.saves || []) this.saves.set(k, v);
@@ -42,11 +42,14 @@ export class MemStore {
   async putAccount(a) {
     const old = this.acc.get(a.id); if (old && old.rec && old.rec !== a.rec) this.rec.delete(old.rec);
     if (old && old.fcode && !a.fcode) a.fcode = old.fcode; if (old && old.prof && !a.prof) a.prof = old.prof; // like the Postgres COALESCE
-    this.acc.set(a.id, a); if (a.rec) this.rec.set(a.rec, a.id); this.touch();
+    if (old && old.email && !a.email) a.email = old.email; if (old && old.phash && !a.phash) a.phash = old.phash;
+    if (old && old.email && old.email !== a.email) this.emails.delete(old.email);
+    this.acc.set(a.id, a); if (a.rec) this.rec.set(a.rec, a.id); if (a.email) this.emails.set(a.email, a.id); this.touch();
   }
+  async findByEmail(email) { const id = this.emails.get(email); return id ? (this.acc.get(id) || null) : null; }
   async findRecovery(h) { return this.rec.get(h) || null; }
   async deleteAccount(id) {
-    const a = this.acc.get(id); if (a && a.rec) this.rec.delete(a.rec); if (a && a.fcode) this.fcodes.delete(a.fcode);
+    const a = this.acc.get(id); if (a && a.rec) this.rec.delete(a.rec); if (a && a.fcode) this.fcodes.delete(a.fcode); if (a && a.email) this.emails.delete(a.email);
     this.acc.delete(id); this.saves.delete(id); for (const m of this.boards.values()) m.delete(id);
     for (const b of [...(this.friends.get(id) || new Map()).keys()]) this._unlink(id, b); this.friends.delete(id);
     for (const k of [...this.freq.keys()]) { const [x, y] = k.split('|'); if (x === id || y === id) this.freq.delete(k); }
@@ -140,14 +143,20 @@ export class PgStore {
       CREATE INDEX IF NOT EXISTS dm_events_day ON dm_events (day);
       ALTER TABLE dm_accounts ADD COLUMN IF NOT EXISTS fcode text UNIQUE;
       ALTER TABLE dm_accounts ADD COLUMN IF NOT EXISTS prof text;
+      ALTER TABLE dm_accounts ADD COLUMN IF NOT EXISTS email text UNIQUE;
+      ALTER TABLE dm_accounts ADD COLUMN IF NOT EXISTS phash text;
+      ALTER TABLE dm_accounts ADD COLUMN IF NOT EXISTS reset_h text;
+      ALTER TABLE dm_accounts ADD COLUMN IF NOT EXISTS reset_exp bigint;
       CREATE TABLE IF NOT EXISTS dm_friends (a text, b text, since bigint, PRIMARY KEY (a, b));
       CREATE TABLE IF NOT EXISTS dm_freq (src text, dst text, at bigint, PRIMARY KEY (src, dst));
       CREATE INDEX IF NOT EXISTS dm_freq_dst ON dm_freq (dst);`);
     return this;
   }
   q(sql, args) { return this.pool.query(sql, args); }
-  async getAccount(id) { const r = await this.q('SELECT * FROM dm_accounts WHERE id=$1', [id]); const a = r.rows[0]; return a ? { id: a.id, tokens: JSON.parse(a.tokens), rec: a.rec, name: a.name, created: +a.created, fcode: a.fcode || null, prof: a.prof || null } : null; }
-  async putAccount(a) { await this.q('INSERT INTO dm_accounts (id,tokens,rec,name,created,fcode,prof) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO UPDATE SET tokens=EXCLUDED.tokens, rec=EXCLUDED.rec, name=EXCLUDED.name, fcode=COALESCE(EXCLUDED.fcode, dm_accounts.fcode), prof=COALESCE(EXCLUDED.prof, dm_accounts.prof)', [a.id, JSON.stringify(a.tokens), a.rec || null, a.name || '', a.created, a.fcode || null, a.prof || null]); }
+  _row(a) { return a ? { id: a.id, tokens: JSON.parse(a.tokens), rec: a.rec, name: a.name, created: +a.created, fcode: a.fcode || null, prof: a.prof || null, email: a.email || null, phash: a.phash || null, resetH: a.reset_h || null, resetExp: a.reset_exp ? +a.reset_exp : null } : null; }
+  async getAccount(id) { const r = await this.q('SELECT * FROM dm_accounts WHERE id=$1', [id]); return this._row(r.rows[0]); }
+  async findByEmail(email) { const r = await this.q('SELECT * FROM dm_accounts WHERE email=$1', [email]); return this._row(r.rows[0]); }
+  async putAccount(a) { await this.q('INSERT INTO dm_accounts (id,tokens,rec,name,created,fcode,prof,email,phash,reset_h,reset_exp) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (id) DO UPDATE SET tokens=EXCLUDED.tokens, rec=EXCLUDED.rec, name=EXCLUDED.name, fcode=COALESCE(EXCLUDED.fcode, dm_accounts.fcode), prof=COALESCE(EXCLUDED.prof, dm_accounts.prof), email=COALESCE(EXCLUDED.email, dm_accounts.email), phash=COALESCE(EXCLUDED.phash, dm_accounts.phash), reset_h=EXCLUDED.reset_h, reset_exp=EXCLUDED.reset_exp', [a.id, JSON.stringify(a.tokens), a.rec || null, a.name || '', a.created, a.fcode || null, a.prof || null, a.email || null, a.phash || null, a.resetH || null, a.resetExp || null]); }
   async deleteAccount(id) { await this.q('DELETE FROM dm_scores WHERE id=$1', [id]); await this.q('DELETE FROM dm_saves WHERE id=$1', [id]); await this.q('DELETE FROM dm_friends WHERE a=$1 OR b=$1', [id]); await this.q('DELETE FROM dm_freq WHERE src=$1 OR dst=$1', [id]); await this.q('DELETE FROM dm_accounts WHERE id=$1', [id]); }
   // ---- v0.8.5 friends ----
   async setFriendCode(id, code) { try { const r = await this.q('UPDATE dm_accounts SET fcode=$2 WHERE id=$1', [id, code]); return r.rowCount === 1; } catch (e) { if (e.code === '23505') return false; throw e; } }

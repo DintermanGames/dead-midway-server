@@ -18,7 +18,16 @@
 //   POST /api/v1/friends/remove  {code}      -> removes a friend, cancels your request or declines theirs
 //   POST /api/v1/profile         {name, ach, hero} -> display name + achievement count shown to friends
 // auth = header  Authorization: Bearer <id>.<token>   (only SHA-256 hashes of tokens and recovery codes are stored)
+// v0.9.1 email/password (same guest account id; cloud save is linked, not wiped):
+//   POST /api/v1/auth/register {email, password} (+ optional Bearer) -> {id, token, rec?, email, exp}
+//   POST /api/v1/auth/login    {email, password} -> {id, token, email, exp}
+//   POST /api/v1/auth/logout   (auth)            -> {ok}  (revokes this session token)
+//   GET  /api/v1/auth/me       (auth)            -> {id, email|null, guest, exp}
+//   POST /api/v1/auth/forgot   {email}           -> {ok, mail}  (always 200; no enumeration)
+//   POST /api/v1/auth/reset    {email, code, password} -> {id, token, email, exp}
 import crypto from 'node:crypto';
+import * as Auth from './auth.mjs';
+import * as Mail from './mail.mjs';
 
 const DAY = 86400000, MAX_BODY = 400 * 1024, MAX_SAVE = 300 * 1024, API_RATE = +(process.env.API_RATE_PER_MIN || 600);
 const ALPHA = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
@@ -39,7 +48,7 @@ export async function ensureFriendCode(store, a) {
 }
 export async function checkToken(store, id, token) {
   if (!ID_RE.test(String(id || '')) || !TOKEN_RE.test(String(token || ''))) return null;
-  const a = await store.getAccount(id); return a && a.tokens.includes(sha(token)) ? a : null;
+  const a = await store.getAccount(id); return a && Auth.tokenOk(a, token) ? a : null;
 }
 export const cleanDisplayName = n => String(n || 'Survivor').replace(/[<>&"]/g, '').replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, '').replace(/\s+/g, ' ').trim().slice(0, 14) || 'Survivor';
 function profOf(a) { try { const p = JSON.parse(a.prof || '{}'); return { ach: Math.max(0, Math.min(999, p.ach | 0)), hero: /^[a-z]{2,12}$/.test(p.hero || '') ? p.hero : '' }; } catch (e) { return { ach: 0, hero: '' }; } }
@@ -61,9 +70,23 @@ export function createApi({ store, version, originOk, ORIGINS, adminKey, log, pr
     if (!b || now - b.t > winMs) { b = { t: now, n: 0 }; buckets.set(k, b); }
     return ++b.n > max;
   }
+  function overKey(k, max, winMs) {
+    const now = Date.now(); const b = buckets.get(k);
+    if (!b || now - b.t > winMs) return false;
+    return b.n >= max;
+  }
+  function clientIp(req) {
+    return String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+  }
   function limited(req, kind, max, winMs) {
-    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
-    return limitedKey(kind + '|' + ip, max, winMs);
+    return limitedKey(kind + '|' + clientIp(req), max, winMs);
+  }
+  function loginOver(req, email, max, winMs) {
+    return overKey('login|' + clientIp(req), max, winMs) || (email ? overKey('loginmail|' + email, max, winMs) : false);
+  }
+  function loginHit(req, email, max, winMs) {
+    limitedKey('login|' + clientIp(req), max, winMs);
+    if (email) limitedKey('loginmail|' + email, max, winMs);
   }
   setInterval(() => { const now = Date.now(); for (const [k, b] of buckets) if (now - b.t > 3600e3) buckets.delete(k); }, 600e3).unref();
 
@@ -79,7 +102,12 @@ export function createApi({ store, version, originOk, ORIGINS, adminKey, log, pr
   async function auth(req) {
     const m = /^Bearer (u_[a-z0-9]{12})\.([a-f0-9]{48})$/.exec(req.headers.authorization || ''); if (!m) return null;
     const a = await store.getAccount(m[1]); if (!a) return { missing: true, id: m[1] };
-    return a.tokens.includes(sha(m[2])) ? a : null;
+    return Auth.tokenOk(a, m[2]) ? a : null;
+  }
+  function publicAcct(a, issued) {
+    const o = { id: a.id, email: a.email || null, guest: !a.email };
+    if (issued) { o.token = issued.token; if (issued.exp) o.exp = issued.exp; }
+    return o;
   }
 
   return async function api(req, res, url, cors) {
@@ -96,21 +124,22 @@ export function createApi({ store, version, originOk, ORIGINS, adminKey, log, pr
           if (!ID_RE.test(b.id) || !TOKEN_RE.test(String(b.token || ''))) return send(400, { error: 'bad account' });
           const a = await store.getAccount(b.id);
           if (a) {
-            if (a.tokens.includes(sha(b.token))) return send(200, { id: a.id, ok: true });
+            if (Auth.tokenOk(a, b.token)) return send(200, { id: a.id, ok: true, email: a.email || null });
             // a second device of the same account after the store was rebuilt: its recovery code proves ownership
-            if (b.rec && a.rec && a.rec === sha(normRecovery(b.rec))) { if (limited(req, 'rec', 10, 60e3)) return send(429, { error: 'slow down' }); a.tokens = [...a.tokens, sha(b.token)].slice(-4); await store.putAccount(a); return send(200, { id: a.id, ok: true, restored: true }); }
+            if (b.rec && a.rec && a.rec === sha(normRecovery(b.rec))) { if (limited(req, 'rec', 10, 60e3)) return send(429, { error: 'slow down' }); a.tokens = [...Auth.normTokens(a.tokens), { h: sha(b.token), exp: null }].slice(-8); await store.putAccount(a); return send(200, { id: a.id, ok: true, restored: true, email: a.email || null }); }
             return send(403, { error: 'token', moved: true });
           }
           if (limited(req, 'acct', 30, 3600e3)) return send(429, { error: 'slow down' });
           let rec = b.rec ? sha(normRecovery(b.rec)) : null; if (rec && await store.findRecovery(rec)) rec = null;
-          await store.putAccount({ id: b.id, tokens: [sha(b.token)], rec, name: cleanName(b.name), created: Date.now() });
+          await store.putAccount({ id: b.id, tokens: [{ h: sha(b.token), exp: null }], rec, name: cleanName(b.name), created: Date.now() });
           return send(200, { id: b.id, ok: true, restored: true });
         }
         if (limited(req, 'acct', 30, 3600e3)) return send(429, { error: 'slow down' });
         const id = 'u_' + crypto.randomBytes(9).toString('base64url').toLowerCase().replace(/[^a-z0-9]/g, '').padEnd(12, '0').slice(0, 12);
-        const token = crypto.randomBytes(24).toString('hex'), rec = newRecovery();
-        await store.putAccount({ id, tokens: [sha(token)], rec: sha(normRecovery(rec)), name: cleanName(b.name), created: Date.now() });
-        return send(200, { id, token, rec });
+        const rec = newRecovery(); const guest = { id, tokens: [], rec: sha(normRecovery(rec)), name: cleanName(b.name), created: Date.now() };
+        const issued = Auth.issueToken(guest, null);
+        await store.putAccount(guest);
+        return send(200, { id, token: issued.token, rec });
       }
       if (url === '/api/v1/account' && M === 'DELETE') { // in-app "Delete cloud save" (Play account-deletion requirement)
         const a = await auth(req); if (!a) return send(401, { error: 'auth' }); if (a.missing) return send(200, { ok: true, deleted: false });
@@ -126,11 +155,108 @@ export function createApi({ store, version, originOk, ORIGINS, adminKey, log, pr
         const b = await body(req), code = normRecovery(b.code);
         if (code.length !== 12) return send(400, { error: 'That code should be 12 letters and numbers.' });
         const id = await store.findRecovery(sha(code)); if (!id) return send(404, { error: 'No save found for that code.' });
-        const a = await store.getAccount(id), token = crypto.randomBytes(24).toString('hex');
-        a.tokens = [...a.tokens, sha(token)].slice(-4); await store.putAccount(a);
+        const a = await store.getAccount(id), issued = Auth.issueToken(a, null);
+        await store.putAccount(a);
         log('account recovered ' + id);
-        return send(200, { id, token, rec: code.slice(0, 4) + '-' + code.slice(4, 8) + '-' + code.slice(8) });
+        return send(200, { id, token: issued.token, rec: code.slice(0, 4) + '-' + code.slice(4, 8) + '-' + code.slice(8), email: a.email || null });
       }
+
+      // ---------- v0.9.1 email / password ----------
+      if (url.startsWith('/api/v1/auth/')) {
+        const LOGIN_MAX = +(process.env.AUTH_LOGIN_MAX || 8), LOGIN_WIN = +(process.env.AUTH_LOGIN_WIN_MS || 15 * 60e3);
+        if (url === '/api/v1/auth/register' && M === 'POST') {
+          if (limited(req, 'reg', 5, 3600e3)) return send(429, { error: 'Too many accounts from this connection. Try later.' });
+          const b = await body(req), email = Auth.validEmail(b.email), pwErr = Auth.validPassword(b.password);
+          if (!email) return send(400, { error: 'Enter a valid email address.' });
+          if (pwErr) return send(400, { error: pwErr });
+          if (await store.findByEmail(email)) return send(409, { error: 'An account with that email already exists. Sign in instead.' });
+          const existing = await auth(req);
+          if (existing && !existing.missing) {
+            if (existing.email) return send(409, { error: 'This save is already signed in as ' + existing.email + '.' });
+            existing.email = email; existing.phash = await Auth.hashPassword(b.password);
+            Auth.pruneTokens(existing);
+            const issued = Auth.issueToken(existing, Auth.SESSION_MS);
+            await store.putAccount(existing);
+            log('email linked ' + existing.id);
+            return send(200, { ...publicAcct(existing, issued), rec: undefined, linked: true });
+          }
+          const rec = newRecovery();
+          const a = { id: 'u_' + crypto.randomBytes(9).toString('base64url').toLowerCase().replace(/[^a-z0-9]/g, '').padEnd(12, '0').slice(0, 12), tokens: [], rec: sha(normRecovery(rec)), name: cleanName(b.name), created: Date.now(), email, phash: await Auth.hashPassword(b.password) };
+          const issued = Auth.issueToken(a, Auth.SESSION_MS);
+          await store.putAccount(a);
+          log('email registered ' + a.id);
+          return send(200, { ...publicAcct(a, issued), rec });
+        }
+        if (url === '/api/v1/auth/login' && M === 'POST') {
+          const b = await body(req), email = Auth.validEmail(b.email);
+          if (loginOver(req, email, LOGIN_MAX, LOGIN_WIN)) return send(429, { error: 'Too many sign-in tries. Wait a few minutes.' });
+          if (!email) { await Auth.checkPassword('x', null); loginHit(req, null, LOGIN_MAX, LOGIN_WIN); return send(400, { error: 'Enter a valid email address.' }); }
+          const a = await store.findByEmail(email);
+          const ok = await Auth.checkPassword(b.password, a && a.phash);
+          if (!a || !ok) { loginHit(req, email, LOGIN_MAX, LOGIN_WIN); return send(401, { error: 'Wrong email or password.' }); }
+          Auth.pruneTokens(a);
+          const issued = Auth.issueToken(a, Auth.SESSION_MS);
+          await store.putAccount(a);
+          log('email login ' + a.id);
+          return send(200, publicAcct(a, issued));
+        }
+        if (url === '/api/v1/auth/logout' && M === 'POST') {
+          const a = await auth(req); if (!a) return send(401, { error: 'auth' }); if (a.missing) return send(200, { ok: true });
+          const m = /^Bearer u_[a-z0-9]{12}\.([a-f0-9]{48})$/.exec(req.headers.authorization || '');
+          if (m) Auth.revokeToken(a, m[1]);
+          await store.putAccount(a);
+          return send(200, { ok: true });
+        }
+        if (url === '/api/v1/auth/me' && M === 'GET') {
+          const a = await auth(req); if (!a) return send(401, { error: 'auth' }); if (a.missing) return send(404, { error: 'no account', missing: true });
+          return send(200, { id: a.id, email: a.email || null, guest: !a.email });
+        }
+        if (url === '/api/v1/auth/forgot' && M === 'POST') {
+          if (limited(req, 'forgot', 5, 3600e3)) return send(429, { error: 'Too many reset requests. Try later.' });
+          const b = await body(req), email = Auth.validEmail(b.email);
+          // Always 200 with the same shape so emails cannot be enumerated.
+          const out = { ok: true };
+          if (email) {
+            const a = await store.findByEmail(email);
+            if (a && a.phash) {
+              if (limitedKey('forgotmail|' + email, 3, 3600e3)) return send(429, { error: 'Too many reset requests. Try later.' });
+              const code = Auth.newResetCode();
+              a.resetH = Auth.hashReset(code); a.resetExp = Date.now() + Auth.RESET_MS;
+              await store.putAccount(a);
+              const msg = Mail.resetEmail(code);
+              const sent = await Mail.send(email, msg.subject, msg.text);
+              out.mail = !!sent.sent;
+              if (!sent.sent) out.reason = sent.reason || 'mail_not_configured';
+              if (process.env.MAIL_DEV === '1' || process.env.MAIL_DEV === 'true') out.devReset = code;
+            } else {
+              out.mail = Mail.configured();
+              if (!out.mail) out.reason = 'mail_not_configured';
+            }
+          } else {
+            out.mail = Mail.configured();
+            if (!out.mail) out.reason = 'mail_not_configured';
+          }
+          return send(200, out);
+        }
+        if (url === '/api/v1/auth/reset' && M === 'POST') {
+          if (limited(req, 'reset', 10, 15 * 60e3)) return send(429, { error: 'Too many tries. Wait a few minutes.' });
+          const b = await body(req), email = Auth.validEmail(b.email), pwErr = Auth.validPassword(b.password);
+          if (!email) return send(400, { error: 'Enter a valid email address.' });
+          if (pwErr) return send(400, { error: pwErr });
+          const a = await store.findByEmail(email);
+          const code = Auth.normReset(b.code);
+          if (!a || !a.resetH || !a.resetExp || a.resetExp < Date.now() || a.resetH !== Auth.hashReset(code)) return send(400, { error: 'That reset code is invalid or has expired.' });
+          a.phash = await Auth.hashPassword(b.password);
+          a.resetH = null; a.resetExp = null;
+          Auth.revokeAll(a);
+          const issued = Auth.issueToken(a, Auth.SESSION_MS);
+          await store.putAccount(a);
+          log('password reset ' + a.id);
+          return send(200, publicAcct(a, issued));
+        }
+        return send(404, { error: 'not found' });
+      }
+
       if (url === '/api/v1/save') {
         const a = await auth(req); if (!a) return send(401, { error: 'auth' }); if (a.missing) return send(404, { error: 'no account', missing: true });
         if (M === 'GET') { const s = await store.getSave(a.id); return send(200, s ? { save: JSON.parse(s.data), savedAt: s.savedAt, progress: s.progress, rev: s.rev } : { save: null, rev: 0 }); }

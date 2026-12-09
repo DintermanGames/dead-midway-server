@@ -24,7 +24,7 @@ const MAX_PLAYERS = 4, MAX_MSG = 512 * 1024, MAX_BUFFER = 1.5 * 1024 * 1024;
 const STATIC_OFF = String(process.env.STATIC_DIR || '').toLowerCase() === 'none' || !fs.existsSync(ROOT);
 const ORIGINS = String(process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim().replace(/\/$/, '')).filter(Boolean);
 const MAX_CLIENTS = +(process.env.MAX_CLIENTS || 400), MAX_ROOMS = +(process.env.MAX_ROOMS || 150), MSG_PER_SEC = 120;
-const VERSION = '0.8.5', started = Date.now();
+const VERSION = '0.9.2', started = Date.now();
 const store = await openStore();
 const presence = { statusOf: id => statusOf(id), friendsChanged: (a, b, added) => friendsChanged(a, b, added), requestsChanged: id => notify(id, { t: 'fr' }), profileChanged: id => profileChanged(id) };
 const api = createApi({ store, version: VERSION, originOk, ORIGINS, adminKey: process.env.ADMIN_KEY || '', log: s => log(s), presence });
