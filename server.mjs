@@ -74,7 +74,7 @@ async function adminGmail(req, res, url) {
 
 // ---------- static files ----------
 const server = http.createServer((req, res) => {
-  const url = decodeURIComponent((req.url || '/').split('?')[0]);
+  let url; try { url = decodeURIComponent((req.url || '/').split('?')[0]); } catch (e) { res.writeHead(400, { 'Content-Type': 'text/plain' }); return res.end('bad request'); } // malformed %-escapes must not crash the server
   const cors = { 'Access-Control-Allow-Origin': ORIGINS.length ? (originOk(req.headers.origin) ? req.headers.origin : 'null') : '*', 'Vary': 'Origin' };
   if (url === '/healthz') { res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...cors }); return res.end(JSON.stringify({ ok: true, version: VERSION, rooms: rooms.size, clients: clients.size, queue: quickQ.length, online: pres.size, store: store.kind + (store.degraded ? ' (' + store.degraded + ')' : ''), uptime: Math.round((Date.now() - started) / 1000) })); }
   if (req.method === 'OPTIONS') { res.writeHead(204, { ...cors, 'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, Authorization', 'Access-Control-Max-Age': '600' }); return res.end(); }
@@ -131,7 +131,7 @@ function parse(c) {
       c.frags.push(payload);
       if (fin) {
         const now = Date.now(); if (now - c.win > 1000) { c.win = now; c.n = 0; } if (++c.n > MSG_PER_SEC) continue; // flood guard
-        const text = Buffer.concat(c.frags).toString('utf8'); c.frags = []; let m; try { m = JSON.parse(text); } catch (e) { continue; } handle(c, m, text);
+        const text = Buffer.concat(c.frags).toString('utf8'); c.frags = []; let m; try { m = JSON.parse(text); } catch (e) { continue; } if (!m || typeof m !== 'object') continue; handle(c, m, text);
       }
     }
   }
